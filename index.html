@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>번호판 실시간 인식 테스트</title>
+<meta name="claude:search" content="A phone-friendly Korean license plate recognition test page. Take or pick a photo of a car plate, the page reads the plate text in the browser with OCR, compares it with an editable list of registered plates and shows an open or closed gate result. Also called ANPR, LPR or parking gate plate checker.">
+<style>
+  :root{--bg:#f4f5f7;--card:#fff;--ink:#1c2230;--mute:#667085;--line:#e3e6ec;--ok:#12805c;--okbg:#e3f5ee;--no:#b42318;--nobg:#fdeceb;--acc:#2456d6}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;padding:14px;max-width:560px;margin-inline:auto}
+  h1{font-size:20px;margin:4px 0 2px}
+  .sub{color:var(--mute);font-size:13px;margin-bottom:12px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+  h2{font-size:15px;margin:0 0 8px}
+  .row{display:flex;gap:8px;flex-wrap:wrap}
+  button,label.btn{appearance:none;border:0;background:var(--acc);color:#fff;font-weight:600;font-size:15px;font-family:inherit;padding:12px 14px;border-radius:10px;cursor:pointer;flex:1;text-align:center;min-width:120px}
+  button.sec,label.btn.sec{background:#e8ecf5;color:var(--ink)}
+  button:disabled{opacity:.5}
+  input[type=file]{display:none}
+  textarea,input[type=text]{width:100%;font:inherit;padding:10px;border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--ink)}
+  textarea{min-height:84px;resize:vertical}
+  canvas,img.prev{max-width:100%;border-radius:10px;display:block;margin-top:10px;background:#000}
+  #status{font-size:13px;color:var(--mute);margin-top:8px;min-height:20px;white-space:pre-wrap}
+  #status.err{color:var(--no)}
+  .gate{border-radius:14px;padding:18px;text-align:center;margin-top:10px;display:none}
+  .gate.ok{display:block;background:var(--okbg);color:var(--ok)}
+  .gate.no{display:block;background:var(--nobg);color:var(--no)}
+  .gate .big{font-size:30px;font-weight:800}
+  .gate .plate{font-size:22px;font-weight:700;letter-spacing:1px;margin-top:4px;color:var(--ink)}
+  .gate .note{font-size:13px;margin-top:6px}
+  table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
+  td,th{text-align:left;padding:6px 4px;border-bottom:1px solid var(--line)}
+  .hint{font-size:12px;color:var(--mute);margin-top:6px}
+  details summary{cursor:pointer;color:var(--mute);font-size:13px}
+</style>
+</head>
+<body>
+<h1>번호판 실시간 인식 테스트</h1>
+<div class="sub">사진 속 번호판을 읽고, 등록 목록과 비교해 차단바가 열릴지 보여줍니다. (실제 차단바는 연결되지 않습니다)</div>
+
+<div class="card">
+  <h2>1. 등록 차량 목록</h2>
+  <textarea id="reg" spellcheck="false" placeholder="한 줄에 번호판 하나. 예) 12가3456"></textarea>
+  <div class="hint">줄바꿈이나 쉼표로 구분해요. 이 기기에만 저장돼요. 테스트하려는 번호판을 여기에 넣어보세요.</div>
+</div>
+
+<div class="card">
+  <h2>2. 카메라</h2>
+  <div class="row">
+    <button id="startBtn">카메라 켜기</button>
+    <button id="stopBtn" class="sec" disabled>끄기</button>
+  </div>
+  <video id="vv" playsinline muted style="width:100%;border-radius:10px;margin-top:10px;background:#000;display:none"></video>
+  <div class="hint">번호판이 화면 가운데에 크게 보이게 해주세요. 켜두면 계속 읽다가 같은 번호가 여러 번 나오면 결과를 보여줘요.</div>
+  <div id="status">카메라를 켜면 시작해요. 처음 한 번은 인식 엔진을 내려받느라 시간이 걸려요.</div>
+  <div id="gate" class="gate">
+    <div class="big" id="gBig"></div>
+    <div class="plate" id="gPlate"></div>
+    <div class="note" id="gNote"></div>
+  </div>
+  <details style="margin-top:10px"><summary>최근 읽은 글자 보기</summary><table id="cands"></table></details>
+</div>
+
+<div class="card">
+  <h2>직접 입력해서 확인</h2>
+  <div class="row"><input id="man" type="text" placeholder="인식이 틀렸다면 번호를 직접 입력 (예: 12가3456)" style="flex:2"><button class="sec" id="manBtn" style="flex:1">확인</button></div>
+  <div class="hint">인식이 실패해도 이 칸으로 등록 목록 비교와 열림/닫힘 표시는 먼저 시험해 볼 수 있어요.</div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.1.1/tesseract.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const REG_KEY = 'plate-test-registered';
+const DEFAULT_LIST = '12가3456\n123나4567';
+
+// ---------- 등록 목록 ----------
+try { $('reg').value = localStorage.getItem(REG_KEY) ?? DEFAULT_LIST; } catch(e){ $('reg').value = DEFAULT_LIST; }
+$('reg').addEventListener('input', () => { try { localStorage.setItem(REG_KEY, $('reg').value); } catch(e){} });
+const norm = s => (s||'').replace(/[\s\-·.]/g,'');
+const registered = () => $('reg').value.split(/[\n,]/).map(norm).filter(Boolean);
+
+// ---------- 번호판 문자열 정리 ----------
+// 한국 번호판: 2~3자리 숫자 + 한글 1자 + 4자리 숫자 (예: 12가3456, 123가4567)
+const DIGIT_FIX = {O:'0',o:'0',D:'0',Q:'0',I:'1',l:'1','|':'1',i:'1',Z:'2',z:'2',S:'5',s:'5',B:'8',G:'6',g:'9',q:'9'};
+function fixDigits(s){ return s.replace(/[A-Za-z|]/g, c => DIGIT_FIX[c] ?? c); }
+function extractPlates(raw){
+  const out = new Set();
+  const text = (raw||'').replace(/\n/g,' ');
+  const re = /([0-9A-Za-z|]{2,3})\s*([가-힣])\s*([0-9A-Za-z|]{4})/g;
+  let m;
+  while ((m = re.exec(text))){
+    const a = fixDigits(m[1]), c = m[2], b = fixDigits(m[3]);
+    if (/^\d{2,3}$/.test(a) && /^\d{4}$/.test(b)) out.add(a + c + b);
+  }
+  return [...out];
+}
+
+// ---------- 결과 표시 ----------
+function showResult(plate, how){
+  const list = registered();
+  const g = $('gate');
+  g.className = 'gate';
+  if (!plate){
+    g.className = 'gate no';
+    $('gBig').textContent = '인식 실패';
+    $('gPlate').textContent = '';
+    $('gNote').textContent = '번호판이 잘 안 보였어요. 더 가까이, 정면에서 다시 찍거나 아래에 직접 입력해 보세요.';
+    return;
+  }
+  const hit = list.includes(plate);
+  g.className = 'gate ' + (hit ? 'ok' : 'no');
+  $('gBig').textContent = hit ? '차단바 열림' : '차단바 닫힘';
+  $('gPlate').textContent = plate;
+  let note = hit ? '등록된 차량입니다.' : '등록되지 않은 차량입니다.';
+  if (!hit){
+    const near = list.find(r => r.length === plate.length && [...r].filter((ch,i)=>ch!==plate[i]).length === 1);
+    if (near) note += ` (등록된 ${near}와 한 글자만 달라요. 인식 오류일 수 있어요)`;
+  }
+  if (how) note += ' · ' + how;
+  $('gNote').textContent = note;
+}
+function setStatus(t, err){ const s = $('status'); s.textContent = t; s.className = err ? 'err' : ''; }
+
+// ---------- 이미지 전처리 (밤/어두운 영상 대응) ----------
+function loadImage(file){
+  return new Promise((res, rej) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => res({img, url});
+    img.onerror = () => rej(new Error('사진을 열 수 없어요'));
+    img.src = url;
+  });
+}
+function drawScaled(img, maxW){
+  const iw = img.naturalWidth || img.videoWidth || img.width, ih = img.naturalHeight || img.videoHeight || img.height;
+  const s = Math.min(1, maxW / iw);
+  const c = document.createElement('canvas');
+  c.width = Math.round(iw * s); c.height = Math.round(ih * s);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  return c;
+}
+function grayData(c){
+  const ctx = c.getContext('2d');
+  const d = ctx.getImageData(0,0,c.width,c.height);
+  const g = new Uint8ClampedArray(c.width*c.height);
+  for (let i=0,j=0;i<d.data.length;i+=4,j++) g[j] = 0.299*d.data[i]+0.587*d.data[i+1]+0.114*d.data[i+2];
+  return g;
+}
+function gToCanvas(g, w, h, invert){
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const ctx = c.getContext('2d'); const d = ctx.createImageData(w,h);
+  for (let j=0;j<g.length;j++){ const v = invert ? 255-g[j] : g[j]; d.data[j*4]=d.data[j*4+1]=d.data[j*4+2]=v; d.data[j*4+3]=255; }
+  ctx.putImageData(d,0,0); return c;
+}
+// 밝기 분포를 늘려서 어두운 사진도 대비를 키움 (상하위 1% 잘라내고 0~255로 펼침)
+function stretch(g){
+  const h = new Uint32Array(256); for (const v of g) h[v|0]++;
+  const lo = pct(h, g.length, 0.01), hi = pct(h, g.length, 0.99), r = Math.max(1, hi-lo);
+  const o = new Uint8ClampedArray(g.length);
+  for (let i=0;i<g.length;i++) o[i] = (g[i]-lo)*255/r;
+  return o;
+}
+function pct(h, n, p){ let a=0; for (let i=0;i<256;i++){ a+=h[i]; if (a>=n*p) return i; } return 255; }
+// 감마 보정: 어두운 영역을 끌어올림
+function gamma(g, gm){ const o = new Uint8ClampedArray(g.length); for (let i=0;i<g.length;i++) o[i] = 255*Math.pow(g[i]/255, gm); return o; }
+// 단순 이진화(Otsu)
+function otsu(g){
+  const h = new Uint32Array(256); for (const v of g) h[v|0]++;
+  let sum=0; for (let i=0;i<256;i++) sum+=i*h[i];
+  let sB=0,wB=0,max=0,th=127; const n=g.length;
+  for (let t=0;t<256;t++){ wB+=h[t]; if(!wB) continue; const wF=n-wB; if(!wF) break; sB+=t*h[t]; const mB=sB/wB, mF=(sum-sB)/wF, v=wB*wF*(mB-mF)*(mB-mF); if(v>max){max=v;th=t;} }
+  const o = new Uint8ClampedArray(n); for (let i=0;i<n;i++) o[i] = g[i]>th?255:0; return o;
+}
+function variants(img){
+  const base = drawScaled(img, img.videoWidth ? 1000 : 1400);
+  const w = base.width, h = base.height;
+  const g = grayData(base);
+  const st = stretch(g);
+  const list = [
+    ['원본', base],
+    ['대비 보정', gToCanvas(st, w, h)],
+    ['어두운 곳 보정', gToCanvas(stretch(gamma(st, 0.55)), w, h)],
+    ['흑백 이진화', gToCanvas(otsu(st), w, h)],
+    ['색 반전(밤 노란 번호판 등)', gToCanvas(st, w, h, true)],
+  ];
+  return list;
+}
+
+// ---------- OCR ----------
+let workerP = null;
+function getWorker(){
+  if (workerP) return workerP;
+  if (!window.Tesseract) return Promise.reject(new Error('인식 엔진(Tesseract)을 불러오지 못했어요.'));
+  workerP = Tesseract.createWorker('kor', 1, {
+    workerPath: 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js',
+    corePath: 'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1',
+    langPath: 'https://cdn.jsdelivr.net/npm/@tesseract.js-data/kor/4.0.0_best_int',
+    logger: m => { if (m.status && m.status.startsWith('loading')) setStatus(`인식 엔진 준비 중… ${m.status} ${Math.round((m.progress||0)*100)}%`); }
+  }).catch(e => { workerP = null; throw e; });
+  return workerP;
+}
+
+let stream = null, running = false;
+const recent = [];      // 최근 읽은 번호판 후보 (최대 6번)
+let holdUntil = 0;
+const logRows = [];
+
+async function start(){
+  if (running) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ setStatus('이 브라우저에서는 카메라를 쓸 수 없어요. 주소가 https로 시작하는지 확인해 주세요.', true); return; }
+  try {
+    setStatus('카메라를 켜는 중…');
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+  } catch(e){ setStatus('카메라를 켜지 못했어요: ' + (e && e.message || e) + '\n브라우저의 카메라 허용을 확인해 주세요.', true); return; }
+  const v = $('vv'); v.srcObject = stream; v.style.display = 'block'; await v.play().catch(()=>{});
+  running = true; $('startBtn').disabled = true; $('stopBtn').disabled = false;
+  let worker;
+  try { worker = await getWorker(); }
+  catch(e){ setStatus('인식 엔진을 불러오지 못했어요: ' + (e && e.message || e), true); stop(); return; }
+  await worker.setParameters({ tessedit_pageseg_mode: '11' });
+  setStatus('인식 중… 번호판을 화면에 보여주세요.');
+  loop(worker);
+}
+function stop(){
+  running = false;
+  if (stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
+  $('vv').style.display = 'none'; $('startBtn').disabled = false; $('stopBtn').disabled = true;
+  setStatus('카메라를 껐어요.');
+}
+async function loop(worker){
+  const v = $('vv');
+  while (running){
+    if (v.videoWidth === 0){ await new Promise(r => setTimeout(r, 200)); continue; }
+    const now = Date.now();
+    // 결과를 보여준 직후 잠깐은 같은 차를 다시 읽지 않음
+    if (now < holdUntil){ await new Promise(r => setTimeout(r, 200)); continue; }
+    try {
+      const vs = variants(v);   // 원본, 대비, 어두운 곳 보정, 이진화, 반전
+      // 한 번에 2가지(대비 보정, 어두운 곳 보정)만 읽어서 속도를 유지
+      for (const idx of [1,2]){
+        if (!running) break;
+        const [name, c] = vs[idx];
+        const r = await worker.recognize(c);
+        const found = extractPlates(r.data.text);
+        logRows.unshift([new Date().toLocaleTimeString('ko-KR'), name, (r.data.text||'').replace(/\s+/g,' ').trim().slice(0,40), found.join(', ') || '-']);
+        if (logRows.length > 12) logRows.pop();
+        recent.push(found); if (recent.length > 6) recent.shift();
+        const count = new Map();
+        for (const fs of recent) for (const f of fs) count.set(f, (count.get(f)||0) + 1);
+        const best = [...count.entries()].sort((a,b)=>b[1]-a[1])[0];
+        if (best && best[1] >= 2){
+          showResult(best[0], `최근 ${recent.length}번 중 ${best[1]}번 일치`);
+          holdUntil = Date.now() + 6000; recent.length = 0; break;
+        }
+      }
+      $('cands').innerHTML = '<tr><th>시각</th><th>보정</th><th>읽은 글자</th><th>번호판</th></tr>' + logRows.map(r => '<tr>'+r.map(x=>`<td>${String(x).replace(/[<>&]/g,'')}</td>`).join('')+'</tr>').join('');
+    } catch(e){ setStatus('오류: ' + (e && e.message || e), true); await new Promise(r => setTimeout(r, 1000)); }
+  }
+}
+$('startBtn').addEventListener('click', start);
+$('stopBtn').addEventListener('click', stop);
+
+// ---------- 직접 입력 ----------
+function manual(){
+  const p = norm($('man').value);
+  if (!p) return;
+  setStatus('직접 입력한 번호로 확인했어요.');
+  showResult(p, '직접 입력');
+}
+$('manBtn').addEventListener('click', manual);
+$('man').addEventListener('keydown', e => { if (e.key==='Enter') manual(); });
+</script>
+</body>
+</html>
