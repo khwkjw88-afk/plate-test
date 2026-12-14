@@ -95,7 +95,7 @@ const DIGIT_FIX = {O:'0',o:'0',D:'0',Q:'0',I:'1',l:'1','|':'1',i:'1',Z:'2',z:'2'
 function fixDigits(s){ return s.replace(/[A-Za-z|]/g, c => DIGIT_FIX[c] ?? c); }
 function extractPlates(raw){
   const out = new Set();
-  const text = (raw||'').replace(/\n/g,' ');
+  const text = (raw||'').replace(/\n/g,' ').replace(/[○〇◯]/g,'0');
   const re = /(?<![0-9])([0-9A-Za-z|]{2,3})\s*([가-힣])\s*([0-9A-Za-z|]{4})(?![0-9])/g;
   let m;
   while ((m = re.exec(text))){
@@ -408,6 +408,31 @@ function cropVariants(v, b, W, H){
   const g = grayData(c), st = stretch(g);
   return { ratio: b.w / b.h, list: [['대비 보정', gToCanvas(st, c.width, c.height)], ['어두운 곳 보정', gToCanvas(stretch(gamma(st, 0.55)), c.width, c.height)], ['흑백 이진화', gToCanvas(otsu(st), c.width, c.height)]], thumb: gToCanvas(st, c.width, c.height) };
 }
+
+// 두 줄짜리 번호판(예: 윗줄 "03수", 아랫줄 "5379")을 윗줄·아랫줄로 나눔
+const tag0 = (b, bi) => b.guide ? '점선' : '후보' + (bi + 1);
+function splitRows(c){
+  const w = c.width, h = c.height, g = grayData(c);
+  const rowE = new Float32Array(h);
+  for (let y=0;y<h;y++){ let n=0; for (let x=1;x<w-1;x++) if (Math.abs(g[y*w+x+1]-g[y*w+x-1]) > 40) n++; rowE[y] = n; }
+  const sm = new Float32Array(h);
+  for (let y=0;y<h;y++){ let a=0,n=0; for (let k=-2;k<=2;k++){ const yy=y+k; if (yy>=0 && yy<h){ a+=rowE[yy]; n++; } } sm[y] = a/n; }
+  const lo = Math.floor(h*0.28), hi = Math.ceil(h*0.62);
+  let ys = Math.round(h*0.42), mn = 1e9;
+  for (let y=lo;y<=hi;y++) if (sm[y] < mn){ mn = sm[y]; ys = y; }
+  let mt = 0, mb = 0;
+  for (let y=0;y<ys;y++) mt = Math.max(mt, sm[y]);
+  for (let y=ys;y<h;y++) mb = Math.max(mb, sm[y]);
+  if (!(mn < 0.55 * Math.min(mt, mb))) ys = Math.round(h*0.42);   // 뚜렷한 줄 사이 틈이 없으면 대략 42% 지점에서 나눔
+  const mk = (y0, y1) => {
+    const B = 10, hh = Math.max(8, y1 - y0);
+    const o = document.createElement('canvas'); o.width = w; o.height = hh + 2*B;
+    const x = o.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, o.width, o.height); x.drawImage(c, 0, y0, w, hh, 0, B, w, hh);
+    return o;
+  };
+  return [mk(0, ys + 2), mk(Math.max(0, ys - 2), h)];
+}
+
 // 한 장면(카메라 한 컷 또는 불러온 사진)에서 번호판 후보를 찾아 읽고, 읽힌 번호판 목록을 돌려줌
 
 // OCR 결과의 글자 하나하나 위치(symbols)를 모음
@@ -447,7 +472,7 @@ async function readFrame(eng, src, widths){
     const cands = detectPlates(g, W, H).slice(0, widths.length > 1 ? 5 : 3);
     cands.push({x: W*0.15, y: H*0.38, w: W*0.7, h: H*0.24, guide: true});
     let strictFound = false;
-    for (const b of cands){
+    for (const [bi, b] of cands.entries()){
       if (!running && src === $('vv')) return found;
       if (b.guide && found.size) break;   // 자동으로 이미 번호판을 읽었으면 점선 상자는 건너뜀
       if (strictFound) break;             // 위치가 가장 그럴듯한 후보에서 완전한 번호판을 읽었으면 나머지는 건너뜀
@@ -462,13 +487,13 @@ async function readFrame(eng, src, widths){
           try { text = await ppRecognize(eng.pp, c); }
           catch(e){ eng.errs.push('고성능 엔진 오류: ' + (e && e.message || e)); eng.pp = null; break; }
           const fs = extractPlates(text);
-          logRows.unshift([new Date().toLocaleTimeString('ko-KR'), (b.guide ? '점선' : '자동') + '·' + name + '·고성능', text.replace(/\s+/g,' ').trim().slice(0,40), fs.join(', ') || '-']);
-          if (logRows.length > 14) logRows.pop();
+          logRows.unshift([new Date().toLocaleTimeString('ko-KR'), tag0(b, bi) + '·' + name + '·고성능', (text.replace(/\s+/g,' ').trim().slice(0,40) || '(빈 결과)'), fs.join(', ') || '-']);
+          if (logRows.length > 24) logRows.pop();
           fs.forEach(f => found.set(f, (found.get(f)||0) + 1));
           if (fs.length){ hit = true; if (fs.some(f => !f.includes('?'))) strictFound = true; break; }
         }
       }
-      if (hit || !worker) continue;
+      if (!hit && worker){
       // 1차: 숫자·번호판 한글만 허용해서 읽기, 2차: 제한 없이 읽기
       for (const [limit, label] of [[true, '제한'], [false, '자유']]){
         const setMain = () => worker.setParameters({ tessedit_pageseg_mode: psm, tessedit_char_whitelist: limit ? PLATE_CHARS : '' });
@@ -482,12 +507,33 @@ async function readFrame(eng, src, widths){
             try { const ref = await refineMiddle(worker, c, r.data); if (ref){ fs = [ref]; tag = '·한글재확인'; } } catch(e){}
             await setMain();
           }
-          logRows.unshift([new Date().toLocaleTimeString('ko-KR'), (b.guide ? '점선' : '자동') + '·' + name + '·' + label + tag, (r.data.text||'').replace(/\s+/g,' ').trim().slice(0,40), fs.join(', ') || '-']);
-          if (logRows.length > 14) logRows.pop();
+          logRows.unshift([new Date().toLocaleTimeString('ko-KR'), tag0(b, bi) + '·' + name + '·' + label + tag, (r.data.text||'').replace(/\s+/g,' ').trim().slice(0,40), fs.join(', ') || '-']);
+          if (logRows.length > 24) logRows.pop();
           fs.forEach(f => found.set(f, (found.get(f)||0) + 1));
           if (fs.length){ hit = true; if (fs.some(f => !f.includes('?'))) strictFound = true; break; }
         }
         if (hit) break;
+      }
+      }
+      // 한 줄로는 못 읽었으면 두 줄 번호판으로 보고 윗줄·아랫줄을 따로 읽어 합침
+      if (!hit){
+        for (const [name, c] of cv.list.slice(0, 2)){
+          const [top, bot] = splitRows(c);
+          if (b === cands[0] && !b.guide && name === cv.list[0][0]){ for (const part of [top, bot]){ const t2 = part; t2.style.cssText = 'height:30px;width:auto;margin:0;border:1px dashed #12805c'; dbg.appendChild(t2); } }
+          let tt = '', tb = '', eng2 = '';
+          try {
+            if (eng.pp){ tt = await ppRecognize(eng.pp, top); tb = await ppRecognize(eng.pp, bot); eng2 = '고성능'; }
+            else if (worker){
+              await worker.setParameters({ tessedit_pageseg_mode: '7', tessedit_char_whitelist: PLATE_CHARS });
+              tt = (await worker.recognize(top)).data.text; tb = (await worker.recognize(bot)).data.text; eng2 = '기본';
+            }
+          } catch(e){ eng.errs.push('두 줄 읽기 오류: ' + (e && e.message || e)); break; }
+          const fs = extractPlates(tt + ' ' + tb);
+          logRows.unshift([new Date().toLocaleTimeString('ko-KR'), tag0(b, bi) + '·2줄·' + eng2, (tt.trim() || '(빈 결과)') + ' | ' + (tb.trim() || '(빈 결과)'), fs.join(', ') || '-']);
+          if (logRows.length > 24) logRows.pop();
+          fs.forEach(f => found.set(f, (found.get(f)||0) + 1));
+          if (fs.length){ hit = true; if (fs.some(f => !f.includes('?'))) strictFound = true; break; }
+        }
       }
     }
     if (found.size) break;   // 큰 크기에서 못 찾았을 때만 다음 크기로
@@ -496,7 +542,8 @@ async function readFrame(eng, src, widths){
 }
 function renderLog(){
   const errs = curEng ? [...new Set(curEng.errs)].map(e => `<tr><td colspan="4" style="color:#b42318">${String(e).replace(/[<>&]/g,'')}</td></tr>`).join('') : '';
-  $('cands').innerHTML = '<tr><th>시각</th><th>방식</th><th>읽은 글자</th><th>번호판</th></tr>' + errs + logRows.map(r => '<tr>'+r.map(x=>`<td>${String(x).replace(/[<>&]/g,'')}</td>`).join('')+'</tr>').join('');
+  const info = curEng ? `<tr><td colspan="4" style="color:#667085">고성능 엔진: ${curEng.pp ? '켜짐 (입력 높이 ' + (curEng.pp.h || '?') + ', 글자 사전 ' + curEng.pp.dict.length + '자)' : '꺼짐'} · 기본 엔진: ${curEng.worker ? '켜짐' : '꺼짐'}</td></tr>` : '';
+  $('cands').innerHTML = '<tr><th>시각</th><th>방식</th><th>읽은 글자</th><th>번호판</th></tr>' + info + errs + logRows.map(r => '<tr>'+r.map(x=>`<td>${String(x).replace(/[<>&]/g,'')}</td>`).join('')+'</tr>').join('');
 }
 async function loop(eng){
   const v = $('vv');
