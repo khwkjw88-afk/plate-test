@@ -340,14 +340,81 @@ async function ppRecognize(pp, canvas){
   }
   throw lastErr;
 }
-// 두 엔진을 준비 (둘 중 하나만 준비돼도 진행)
+
+// ---------- 번호판 전용 인식 모델: KR_LPR tinyLPR (TFLite, 86KB) ----------
+// 출처: noahzhy/KR_LPR (GPL-3.0). 모델 파일은 실행할 때 Hugging Face에서 내려받음
+const TF_VER = '4.22.0', TFL_VER = '0.0.1-alpha.10';
+const LPR_URL = 'https://huggingface.co/spaces/noahzhy/KR_LPR/resolve/main/model.tflite';
+const LPR_LABELS = ['1','2','3','4','5','6','7','8','9','0','가','나','다','라','마','거','너','더','러','머','버','서','어','저','고','노','도','로','모','보','소','오','조','구','누','두','루','무','부','수','우','주','하','허','호','바','사','아','자','배','서울','부산','대구','인천','광주','대전','울산','세종','경기','강원','충북','충남','전북','전남','경북','경남','제주'];
+let lprP = null;
+function getLPR(){
+  if (lprP) return lprP;
+  lprP = (async () => {
+    setStatus('번호판 전용 모델을 불러오는 중…');
+    if (!window.tf){
+      await loadScript(`https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-core@${TF_VER}/dist/tf-core.min.js`);
+      await loadScript(`https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-cpu@${TF_VER}/dist/tf-backend-cpu.min.js`);
+    }
+    if (!window.tflite) await loadScript(`https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-tflite@${TFL_VER}/dist/tf-tflite.min.js`);
+    tflite.setWasmPath(`https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-tflite@${TFL_VER}/dist/`);
+    const model = await tflite.loadTFLiteModel(LPR_URL);
+    return { model };
+  })().catch(e => { lprP = null; throw e; });
+  return lprP;
+}
+// 번호판 부분 그림을 192×96 검은 바탕 왼쪽 위에 비율을 유지해 놓고(흑백, 0~1) 읽음
+async function lprRecognize(lpr, canvas, enhance){
+  const TW = 192, TH = 96;
+  const sc = Math.min(TW / canvas.width, TH / canvas.height);
+  const w = Math.max(1, Math.round(canvas.width * sc)), h = Math.max(1, Math.round(canvas.height * sc));
+  const t = document.createElement('canvas'); t.width = TW; t.height = TH;
+  const tx = t.getContext('2d', {willReadFrequently:true}); tx.fillStyle = '#000'; tx.fillRect(0, 0, TW, TH);
+  tx.imageSmoothingQuality = 'high'; tx.drawImage(canvas, 0, 0, w, h);
+  const d = tx.getImageData(0, 0, TW, TH).data;
+  let g = new Uint8ClampedArray(TW * TH);
+  for (let i = 0; i < g.length; i++) g[i] = 0.299*d[i*4] + 0.587*d[i*4+1] + 0.114*d[i*4+2];
+  if (enhance){ // 그림이 있는 부분만 대비를 늘림
+    const part = new Uint8ClampedArray(w * h); for (let y=0;y<h;y++) for (let x=0;x<w;x++) part[y*w+x] = g[y*TW+x];
+    const st = stretch(part); for (let y=0;y<h;y++) for (let x=0;x<w;x++) g[y*TW+x] = st[y*w+x];
+  }
+  const f = new Float32Array(TW * TH); for (let i = 0; i < f.length; i++) f[i] = g[i] / 255;
+  const inp = tf.tensor4d(f, [1, TH, TW, 1]);
+  let out = lpr.model.predict(inp);
+  if (Array.isArray(out)) out = out[0]; else if (out && !out.data && typeof out === 'object') out = Object.values(out)[0];
+  const data = await out.data(), shp = out.shape, C = shp[shp.length-1], T = data.length / C;
+  inp.dispose(); if (out.dispose) out.dispose();
+  let text = '', prev = -1;
+  for (let ti = 0; ti < T; ti++){
+    let bi = 0, bv = -1e9; const off = ti * C;
+    for (let ci = 0; ci < C; ci++){ const v = data[off + ci]; if (v > bv){ bv = v; bi = ci; } }
+    if (bi !== C - 1 && bi !== prev) text += LPR_LABELS[bi] || '';   // 마지막 번호가 "빈 칸"
+    prev = bi;
+  }
+  return text;
+}
+// 위치 상자에서 여백을 조금만 두고 잘라냄 (원본 해상도, 너무 크면 반씩 줄임)
+function cropTight(v, b, W, H){
+  const sx = sw(v) / W, sy = sh(v) / H, px = b.w * 0.04, py = b.h * 0.1;
+  const x = Math.max(0, (b.x - px) * sx), y = Math.max(0, (b.y - py) * sy);
+  const w = Math.min(sw(v) - x, (b.w + 2*px) * sx), h = Math.min(sh(v) - y, (b.h + 2*py) * sy);
+  let cur = document.createElement('canvas'); cur.width = Math.max(1, Math.round(w)); cur.height = Math.max(1, Math.round(h));
+  cur.getContext('2d').drawImage(v, x, y, w, h, 0, 0, cur.width, cur.height);
+  while (cur.width / 2 >= 384){
+    const n = document.createElement('canvas'); n.width = Math.round(cur.width / 2); n.height = Math.round(cur.height / 2);
+    const nx = n.getContext('2d'); nx.imageSmoothingQuality = 'high'; nx.drawImage(cur, 0, 0, n.width, n.height); cur = n;
+  }
+  return cur;
+}
+
+// 엔진들을 준비 (하나만 준비돼도 진행)
 let curEng = null;
 async function getEngines(){
-  const eng = { pp: null, worker: null, errs: [] };
+  const eng = { lpr: null, pp: null, worker: null, errs: [] };
+  try { eng.lpr = await getLPR(); } catch(e){ eng.errs.push('번호판 전용 모델: ' + (e && e.message || e)); }
   try { eng.pp = await getPP(); } catch(e){ eng.errs.push('고성능 엔진: ' + (e && e.message || e)); }
   setStatus('기본 인식 엔진을 준비하는 중…');
   try { eng.worker = await getWorker(); } catch(e){ eng.errs.push('기본 엔진: ' + (e && e.message || e)); }
-  if (!eng.pp && !eng.worker) throw new Error(eng.errs.join(' / '));
+  if (!eng.lpr && !eng.pp && !eng.worker) throw new Error(eng.errs.join(' / '));
   curEng = eng;
   return eng;
 }
@@ -480,8 +547,22 @@ async function readFrame(eng, src, widths){
       const th = cv.thumb; th.style.cssText = 'height:44px;width:auto;margin:0;border:1px solid ' + (b.guide ? '#bbb' : '#2456d6'); dbg.appendChild(th);
       const psm = cv.ratio < 2.8 ? '6' : '7';
       let hit = false;
-      // 먼저 고성능 엔진(PaddleOCR 한국어)으로 읽기
-      if (eng.pp){
+      // 가장 먼저 번호판 전용 모델(KR_LPR)로 읽기
+      if (eng.lpr){
+        const tight = cropTight(src, b, W, H);
+        for (const [name, enh] of [['원본 흑백', false], ['대비 보정', true]]){
+          let text = '';
+          try { text = await lprRecognize(eng.lpr, tight, enh); }
+          catch(e){ eng.errs.push('번호판 전용 모델 오류: ' + (e && e.message || e)); eng.lpr = null; break; }
+          const fs = extractPlates(text);
+          logRows.unshift([new Date().toLocaleTimeString('ko-KR'), tag0(b, bi) + '·' + name + '·전용', (text.trim() || '(빈 결과)'), fs.join(', ') || '-']);
+          if (logRows.length > 24) logRows.pop();
+          fs.forEach(f => found.set(f, (found.get(f)||0) + 1));
+          if (fs.length){ hit = true; if (fs.some(f => !f.includes('?'))) strictFound = true; break; }
+        }
+      }
+      // 다음으로 고성능 엔진(PaddleOCR 한국어)으로 읽기
+      if (!hit && eng.pp){
         for (const [name, c] of cv.list){
           let text = '';
           try { text = await ppRecognize(eng.pp, c); }
@@ -542,7 +623,7 @@ async function readFrame(eng, src, widths){
 }
 function renderLog(){
   const errs = curEng ? [...new Set(curEng.errs)].map(e => `<tr><td colspan="4" style="color:#b42318">${String(e).replace(/[<>&]/g,'')}</td></tr>`).join('') : '';
-  const info = curEng ? `<tr><td colspan="4" style="color:#667085">고성능 엔진: ${curEng.pp ? '켜짐 (입력 높이 ' + (curEng.pp.h || '?') + ', 글자 사전 ' + curEng.pp.dict.length + '자)' : '꺼짐'} · 기본 엔진: ${curEng.worker ? '켜짐' : '꺼짐'}</td></tr>` : '';
+  const info = curEng ? `<tr><td colspan="4" style="color:#667085">전용 모델: ${curEng.lpr ? '켜짐' : '꺼짐'} · 고성능 엔진: ${curEng.pp ? '켜짐 (입력 높이 ' + (curEng.pp.h || '?') + ', 글자 사전 ' + curEng.pp.dict.length + '자)' : '꺼짐'} · 기본 엔진: ${curEng.worker ? '켜짐' : '꺼짐'}</td></tr>` : '';
   $('cands').innerHTML = '<tr><th>시각</th><th>방식</th><th>읽은 글자</th><th>번호판</th></tr>' + info + errs + logRows.map(r => '<tr>'+r.map(x=>`<td>${String(x).replace(/[<>&]/g,'')}</td>`).join('')+'</tr>').join('');
 }
 async function loop(eng){
