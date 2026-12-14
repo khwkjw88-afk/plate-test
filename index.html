@@ -51,8 +51,13 @@
     <button id="startBtn">카메라 켜기</button>
     <button id="stopBtn" class="sec" disabled>끄기</button>
   </div>
-  <video id="vv" playsinline muted style="width:100%;border-radius:10px;margin-top:10px;background:#000;display:none"></video>
-  <div class="hint">번호판이 화면 가운데에 크게 보이게 해주세요. 켜두면 계속 읽다가 같은 번호가 여러 번 나오면 결과를 보여줘요.</div>
+  <div id="vwrap" style="position:relative;margin-top:10px;display:none">
+    <video id="vv" playsinline muted style="width:100%;border-radius:10px;background:#000;display:block"></video>
+    <div style="position:absolute;left:15%;top:38%;width:70%;height:24%;border:2px dashed rgba(255,255,255,.85);border-radius:6px;pointer-events:none"></div>
+  </div>
+  <div class="hint">화면에서 번호판 위치를 자동으로 찾아 그 부분만 읽어요. 점선 상자 안에 번호판이 오게 하면 더 잘 읽혀요. 같은 번호가 여러 번 나오면 결과를 보여줘요.</div>
+  <div id="dbg" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"></div>
+  <div class="hint" id="dbgNote" style="display:none">↑ 지금 글자를 읽고 있는 부분이에요. 번호판이 여기에 안 보이면 위치를 못 찾은 거예요.</div>
   <div id="status">카메라를 켜면 시작해요. 처음 한 번은 인식 엔진을 내려받느라 시간이 걸려요.</div>
   <div id="gate" class="gate">
     <div class="big" id="gBig"></div>
@@ -72,7 +77,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const REG_KEY = 'plate-test-registered';
-const DEFAULT_LIST = '12가3456\n123나4567';
+const DEFAULT_LIST = '33수8972\n12가3456\n123나4567';
 
 // ---------- 등록 목록 ----------
 try { $('reg').value = localStorage.getItem(REG_KEY) ?? DEFAULT_LIST; } catch(e){ $('reg').value = DEFAULT_LIST; }
@@ -187,6 +192,70 @@ function variants(img){
   return list;
 }
 
+// ---------- 번호판 위치 찾기 ----------
+// g: 흑백 픽셀(0~255) 배열, w×h. 글자 획이 촘촘하게 모인 가로로 긴 사각형을 찾아 후보 상자를 돌려줌.
+function detectPlates(g, w, h){
+  // 1) 세로 획 경계(좌우 밝기 차이가 큰 곳) 표시
+  const E = new Uint8Array(w*h);
+  for (let y=0;y<h;y++){
+    const r = y*w;
+    for (let x=1;x<w-1;x++) if (Math.abs(g[r+x+1]-g[r+x-1]) > 40) E[r+x] = 1;
+  }
+  // 2) 적분 이미지로 창(WIN_W×WIN_H) 안의 경계 밀도 계산
+  const iw = w+1, I = new Int32Array(iw*(h+1));
+  for (let y=0;y<h;y++){
+    let run = 0;
+    for (let x=0;x<w;x++){ run += E[y*w+x]; I[(y+1)*iw+x+1] = I[y*iw+x+1] + run; }
+  }
+  const WW = Math.max(9, Math.round(w*0.035)), WH = Math.max(5, Math.round(w*0.014));
+  const M = new Uint8Array(w*h);
+  for (let y=0;y<h-WH;y++){
+    for (let x=0;x<w-WW;x++){
+      const s = I[(y+WH)*iw+x+WW] - I[y*iw+x+WW] - I[(y+WH)*iw+x] + I[y*iw+x];
+      if (s > WW*WH*0.22) M[(y+Math.floor(WH/2))*w + x+Math.floor(WW/2)] = 1;
+    }
+  }
+  // 3) 가까운 덩어리를 이어 붙이기 (가로 방향으로 길게 늘림)
+  const D = new Uint8Array(w*h), gapX = Math.round(w*0.02), gapY = 2;
+  for (let y=0;y<h;y++){
+    let last = -1e9;
+    for (let x=0;x<w;x++){ if (M[y*w+x]) last = x; if (x-last <= gapX) D[y*w+x] = 1; }
+  }
+  for (let x=0;x<w;x++){
+    let last = -1e9;
+    for (let y=0;y<h;y++){ if (D[y*w+x]) last = y; else if (y-last <= gapY && last>=0) D[y*w+x] = 1; }
+  }
+  // 4) 덩어리(연결 영역) 찾기
+  const lab = new Int32Array(w*h), stack = new Int32Array(w*h);
+  const boxes = []; let id = 0;
+  for (let i=0;i<w*h;i++){
+    if (!D[i] || lab[i]) continue;
+    id++; let sp = 0; stack[sp++] = i; lab[i] = id;
+    let x0=w,y0=h,x1=0,y1=0,cnt=0;
+    while (sp){
+      const p = stack[--sp], px = p % w, py = (p / w) | 0;
+      cnt++; if (px<x0) x0=px; if (px>x1) x1=px; if (py<y0) y0=py; if (py>y1) y1=py;
+      if (px>0 && D[p-1] && !lab[p-1]){ lab[p-1]=id; stack[sp++]=p-1; }
+      if (px<w-1 && D[p+1] && !lab[p+1]){ lab[p+1]=id; stack[sp++]=p+1; }
+      if (py>0 && D[p-w] && !lab[p-w]){ lab[p-w]=id; stack[sp++]=p-w; }
+      if (py<h-1 && D[p+w] && !lab[p+w]){ lab[p+w]=id; stack[sp++]=p+w; }
+    }
+    const bw = x1-x0+1, bh = y1-y0+1, ar = bw/bh;
+    if (bw < w*0.08 || bw > w*0.8 || bh < 8 || ar < 1.6 || ar > 7.5) continue;
+    const fill = cnt / (bw*bh);
+    if (fill < 0.45) continue;
+    // 상자 안의 밝기 대비 (번호판은 밝은 바탕에 어두운 글자)
+    let mn=255, mx=0, sum=0, n=0;
+    for (let y=y0;y<=y1;y+=2) for (let x=x0;x<=x1;x+=2){ const v=g[y*w+x]; sum+=v; n++; if(v<mn)mn=v; if(v>mx)mx=v; }
+    const contrast = mx-mn;
+    // 점수: 번호판 비율(약 2.1 또는 4.7)에 가까울수록, 채움·대비가 클수록 높게
+    const ratioScore = Math.max(Math.exp(-Math.pow(Math.log(ar/4.7),2)/0.18), Math.exp(-Math.pow(Math.log(ar/2.1),2)/0.18));
+    boxes.push({x:x0, y:y0, w:bw, h:bh, score: ratioScore * fill * (contrast/255) * Math.sqrt(bw*bh)});
+  }
+  boxes.sort((a,b) => b.score - a.score);
+  return boxes.slice(0, 4);
+}
+
 // ---------- OCR ----------
 let workerP = null;
 function getWorker(){
@@ -213,48 +282,78 @@ async function start(){
     setStatus('카메라를 켜는 중…');
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
   } catch(e){ setStatus('카메라를 켜지 못했어요: ' + (e && e.message || e) + '\n브라우저의 카메라 허용을 확인해 주세요.', true); return; }
-  const v = $('vv'); v.srcObject = stream; v.style.display = 'block'; await v.play().catch(()=>{});
+  const v = $('vv'); v.srcObject = stream; $('vwrap').style.display = 'block'; await v.play().catch(()=>{});
   running = true; $('startBtn').disabled = true; $('stopBtn').disabled = false;
   let worker;
   try { worker = await getWorker(); }
   catch(e){ setStatus('인식 엔진을 불러오지 못했어요: ' + (e && e.message || e), true); stop(); return; }
-  await worker.setParameters({ tessedit_pageseg_mode: '11' });
   setStatus('인식 중… 번호판을 화면에 보여주세요.');
   loop(worker);
 }
 function stop(){
   running = false;
   if (stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
-  $('vv').style.display = 'none'; $('startBtn').disabled = false; $('stopBtn').disabled = true;
+  $('vwrap').style.display = 'none'; $('dbg').innerHTML = ''; $('dbgNote').style.display = 'none'; $('startBtn').disabled = false; $('stopBtn').disabled = true;
   setStatus('카메라를 껐어요.');
+}
+// 번호판에 쓰이는 글자만 읽도록 제한 (숫자 + 번호판용 한글)
+const PLATE_CHARS = '0123456789가나다라마거너더러머버서어저고노도로모보소오조구누두루무부수우주하허호바사아자배';
+function frameGray(v){
+  const W = 480, H = Math.round(v.videoHeight * W / v.videoWidth);
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const ctx = c.getContext('2d', {willReadFrequently:true}); ctx.drawImage(v, 0, 0, W, H);
+  return {g: grayData(c), W, H};
+}
+// 후보 상자 부분만 원본 해상도에서 잘라 크게 키우고, 대비를 보정한 사본 두 개를 만듦
+function cropVariants(v, b, W, H){
+  const sx = v.videoWidth / W, sy = v.videoHeight / H;
+  const padX = b.w * 0.08, padY = b.h * 0.25;
+  const x = Math.max(0, (b.x - padX) * sx), y = Math.max(0, (b.y - padY) * sy);
+  const w = Math.min(v.videoWidth - x, (b.w + 2*padX) * sx), h = Math.min(v.videoHeight - y, (b.h + 2*padY) * sy);
+  const s = Math.min(900 / w, 110 / h);
+  const cw = Math.max(40, Math.round(w * s)), ch = Math.max(20, Math.round(h * s)), B = 12;
+  const c = document.createElement('canvas'); c.width = cw + 2*B; c.height = ch + 2*B;
+  const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(v, x, y, w, h, B, B, cw, ch);
+  const g = grayData(c), st = stretch(g);
+  return { ratio: b.w / b.h, list: [['대비 보정', gToCanvas(st, c.width, c.height)], ['어두운 곳 보정', gToCanvas(stretch(gamma(st, 0.55)), c.width, c.height)]], thumb: gToCanvas(st, c.width, c.height) };
 }
 async function loop(worker){
   const v = $('vv');
   while (running){
     if (v.videoWidth === 0){ await new Promise(r => setTimeout(r, 200)); continue; }
-    const now = Date.now();
     // 결과를 보여준 직후 잠깐은 같은 차를 다시 읽지 않음
-    if (now < holdUntil){ await new Promise(r => setTimeout(r, 200)); continue; }
+    if (Date.now() < holdUntil){ await new Promise(r => setTimeout(r, 200)); continue; }
     try {
-      const vs = variants(v);   // 원본, 대비, 어두운 곳 보정, 이진화, 반전
-      // 한 번에 2가지(대비 보정, 어두운 곳 보정)만 읽어서 속도를 유지
-      for (const idx of [1,2]){
+      const {g, W, H} = frameGray(v);
+      // 자동으로 찾은 후보 + 점선 상자 안쪽을 함께 읽음
+      const cands = detectPlates(g, W, H).slice(0, 3);
+      cands.push({x: W*0.15, y: H*0.38, w: W*0.7, h: H*0.24, guide: true});
+      const dbg = $('dbg'); dbg.innerHTML = ''; $('dbgNote').style.display = 'block';
+      const found = new Set();
+      for (const b of cands){
         if (!running) break;
-        const [name, c] = vs[idx];
-        const r = await worker.recognize(c);
-        const found = extractPlates(r.data.text);
-        logRows.unshift([new Date().toLocaleTimeString('ko-KR'), name, (r.data.text||'').replace(/\s+/g,' ').trim().slice(0,40), found.join(', ') || '-']);
-        if (logRows.length > 12) logRows.pop();
-        recent.push(found); if (recent.length > 6) recent.shift();
-        const count = new Map();
-        for (const fs of recent) for (const f of fs) count.set(f, (count.get(f)||0) + 1);
-        const best = [...count.entries()].sort((a,b)=>b[1]-a[1])[0];
-        if (best && best[1] >= 2){
-          showResult(best[0], `최근 ${recent.length}번 중 ${best[1]}번 일치`);
-          holdUntil = Date.now() + 6000; recent.length = 0; break;
+        const cv = cropVariants(v, b, W, H);
+        const th = cv.thumb; th.style.cssText = 'height:44px;width:auto;margin:0;border:1px solid ' + (b.guide ? '#bbb' : '#2456d6'); dbg.appendChild(th);
+        await worker.setParameters({ tessedit_pageseg_mode: cv.ratio < 2.8 ? '6' : '7', tessedit_char_whitelist: PLATE_CHARS });
+        for (const [name, c] of cv.list){
+          const r = await worker.recognize(c);
+          const fs = extractPlates(r.data.text);
+          logRows.unshift([new Date().toLocaleTimeString('ko-KR'), (b.guide ? '점선 상자' : '자동') + '·' + name, (r.data.text||'').replace(/\s+/g,' ').trim().slice(0,40), fs.join(', ') || '-']);
+          if (logRows.length > 12) logRows.pop();
+          fs.forEach(f => found.add(f));
+          if (fs.length) break;
         }
       }
-      $('cands').innerHTML = '<tr><th>시각</th><th>보정</th><th>읽은 글자</th><th>번호판</th></tr>' + logRows.map(r => '<tr>'+r.map(x=>`<td>${String(x).replace(/[<>&]/g,'')}</td>`).join('')+'</tr>').join('');
+      recent.push([...found]); if (recent.length > 6) recent.shift();
+      const count = new Map();
+      for (const fs of recent) for (const f of fs) count.set(f, (count.get(f)||0) + 1);
+      const best = [...count.entries()].sort((a,b)=>b[1]-a[1])[0];
+      if (best && best[1] >= 2){
+        showResult(best[0], `최근 ${recent.length}번 중 ${best[1]}번 일치`);
+        holdUntil = Date.now() + 6000; recent.length = 0;
+      }
+      $('cands').innerHTML = '<tr><th>시각</th><th>방식</th><th>읽은 글자</th><th>번호판</th></tr>' + logRows.map(r => '<tr>'+r.map(x=>`<td>${String(x).replace(/[<>&]/g,'')}</td>`).join('')+'</tr>').join('');
     } catch(e){ setStatus('오류: ' + (e && e.message || e), true); await new Promise(r => setTimeout(r, 1000)); }
   }
 }
