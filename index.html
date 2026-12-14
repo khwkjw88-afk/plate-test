@@ -96,7 +96,7 @@ function fixDigits(s){ return s.replace(/[A-Za-z|]/g, c => DIGIT_FIX[c] ?? c); }
 function extractPlates(raw){
   const out = new Set();
   const text = (raw||'').replace(/\n/g,' ');
-  const re = /([0-9A-Za-z|]{2,3})\s*([가-힣])\s*([0-9A-Za-z|]{4})/g;
+  const re = /(?<![0-9])([0-9A-Za-z|]{2,3})\s*([가-힣])\s*([0-9A-Za-z|]{4})(?![0-9])/g;
   let m;
   while ((m = re.exec(text))){
     const a = fixDigits(m[1]), c = m[2], b = fixDigits(m[3]);
@@ -104,7 +104,7 @@ function extractPlates(raw){
   }
   if (!out.size){
     // 한글 한 글자만 못 읽은 경우: 앞 숫자 + ? + 뒤 4자리
-    const re2 = /(\d{2,3})\s*[^\d\s]{1,2}\s*(\d{4})/g;
+    const re2 = /(?<!\d)(\d{2,3})\s*[^\d\s]{1,2}\s*(\d{4})(?!\d)/g;
     while ((m = re2.exec(text))) out.add(m[1] + '?' + m[2]);
   }
   return [...out];
@@ -344,6 +344,35 @@ function cropVariants(v, b, W, H){
   return { ratio: b.w / b.h, list: [['대비 보정', gToCanvas(st, c.width, c.height)], ['어두운 곳 보정', gToCanvas(stretch(gamma(st, 0.55)), c.width, c.height)], ['흑백 이진화', gToCanvas(otsu(st), c.width, c.height)]], thumb: gToCanvas(st, c.width, c.height) };
 }
 // 한 장면(카메라 한 컷 또는 불러온 사진)에서 번호판 후보를 찾아 읽고, 읽힌 번호판 목록을 돌려줌
+
+// OCR 결과의 글자 하나하나 위치(symbols)를 모음
+function symbolsOf(d){
+  if (d.symbols && d.symbols.length) return d.symbols;
+  const out = [];
+  for (const bl of d.blocks || []) for (const p of bl.paragraphs || []) for (const l of p.lines || []) for (const w of l.words || []) for (const sy of w.symbols || []) out.push(sy);
+  return out;
+}
+// 숫자는 맞게 읽었는데 가운데 한글만 숫자·기호로 잘못 읽힌 경우: 그 글자 한 칸만 따로 잘라서 한글만 허용해 다시 읽음
+async function refineMiddle(worker, canvas, d){
+  const syms = symbolsOf(d).filter(sy => sy.text && sy.text.length === 1 && sy.bbox);
+  const txt = syms.map(sy => sy.text).join('');
+  let m = /(?<!\d)(\d{2,3})([^\d\s가-힣])(\d{4})(?!\d)/.exec(txt) || /(?<!\d)(\d{2})(\d)(\d{4})(?!\d)/.exec(txt) || /(?<!\d)(\d{3})(\d)(\d{4})(?!\d)/.exec(txt);
+  if (!m) return null;
+  const mid = m.index + m[1].length, sy = syms[mid];
+  if (!sy) return null;
+  const bb = sy.bbox, bh = bb.y1 - bb.y0, pad = Math.round(bh * 0.15);
+  const x0 = Math.max(0, bb.x0 - pad), y0 = Math.max(0, bb.y0 - pad), x1 = Math.min(canvas.width, bb.x1 + pad), y1 = Math.min(canvas.height, bb.y1 + pad);
+  const w = x1 - x0, h = y1 - y0; if (w < 4 || h < 4) return null;
+  const sc = 90 / h, B = 16;
+  const c = document.createElement('canvas'); c.width = Math.round(w*sc) + 2*B; c.height = Math.round(h*sc) + 2*B;
+  const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.imageSmoothingQuality = 'high'; ctx.drawImage(canvas, x0, y0, w, h, B, B, Math.round(w*sc), Math.round(h*sc));
+  await worker.setParameters({ tessedit_pageseg_mode: '10', tessedit_char_whitelist: PLATE_CHARS.replace(/[0-9]/g, '') });
+  const r = await worker.recognize(c);
+  const ch = ((r.data.text || '').match(/[가-힣]/) || [])[0];
+  return ch ? m[1] + ch + m[3] : null;
+}
+
 async function readFrame(worker, src, widths){
   const found = new Map();
   const dbg = $('dbg'); dbg.innerHTML = ''; $('dbgNote').style.display = 'block';
@@ -351,23 +380,32 @@ async function readFrame(worker, src, widths){
     const {g, W, H} = frameGray(src, Wd);
     const cands = detectPlates(g, W, H).slice(0, widths.length > 1 ? 5 : 3);
     cands.push({x: W*0.15, y: H*0.38, w: W*0.7, h: H*0.24, guide: true});
+    let strictFound = false;
     for (const b of cands){
       if (!running && src === $('vv')) return found;
       if (b.guide && found.size) break;   // 자동으로 이미 번호판을 읽었으면 점선 상자는 건너뜀
+      if (strictFound) break;             // 위치가 가장 그럴듯한 후보에서 완전한 번호판을 읽었으면 나머지는 건너뜀
       const cv = cropVariants(src, b, W, H);
       const th = cv.thumb; th.style.cssText = 'height:44px;width:auto;margin:0;border:1px solid ' + (b.guide ? '#bbb' : '#2456d6'); dbg.appendChild(th);
       const psm = cv.ratio < 2.8 ? '6' : '7';
       let hit = false;
       // 1차: 숫자·번호판 한글만 허용해서 읽기, 2차: 제한 없이 읽기
       for (const [limit, label] of [[true, '제한'], [false, '자유']]){
-        await worker.setParameters({ tessedit_pageseg_mode: psm, tessedit_char_whitelist: limit ? PLATE_CHARS : '' });
+        const setMain = () => worker.setParameters({ tessedit_pageseg_mode: psm, tessedit_char_whitelist: limit ? PLATE_CHARS : '' });
+        await setMain();
         for (const [name, c] of cv.list){
           const r = await worker.recognize(c);
-          const fs = extractPlates(r.data.text);
-          logRows.unshift([new Date().toLocaleTimeString('ko-KR'), (b.guide ? '점선' : '자동') + '·' + name + '·' + label, (r.data.text||'').replace(/\s+/g,' ').trim().slice(0,40), fs.join(', ') || '-']);
+          let fs = extractPlates(r.data.text);
+          let tag = '';
+          if (!fs.some(f => !f.includes('?'))){
+            // 한글 한 글자만 틀리게 읽힌 경우를 한 번 더 확인
+            try { const ref = await refineMiddle(worker, c, r.data); if (ref){ fs = [ref]; tag = '·한글재확인'; } } catch(e){}
+            await setMain();
+          }
+          logRows.unshift([new Date().toLocaleTimeString('ko-KR'), (b.guide ? '점선' : '자동') + '·' + name + '·' + label + tag, (r.data.text||'').replace(/\s+/g,' ').trim().slice(0,40), fs.join(', ') || '-']);
           if (logRows.length > 14) logRows.pop();
           fs.forEach(f => found.set(f, (found.get(f)||0) + 1));
-          if (fs.length){ hit = true; break; }
+          if (fs.length){ hit = true; if (fs.some(f => !f.includes('?'))) strictFound = true; break; }
         }
         if (hit) break;
       }
@@ -390,7 +428,7 @@ async function loop(worker){
       recent.push([...found.keys()]); if (recent.length > 6) recent.shift();
       const count = new Map();
       for (const fs of recent) for (const f of fs) count.set(f, (count.get(f)||0) + 1);
-      const best = [...count.entries()].sort((a,b)=>b[1]-a[1])[0];
+      const best = [...count.entries()].sort((a,b) => (a[0].includes('?') - b[0].includes('?')) || (b[1]-a[1]))[0];
       if (best && best[1] >= 2){
         showResult(best[0], `최근 ${recent.length}번 중 ${best[1]}번 일치`);
         holdUntil = Date.now() + 6000; recent.length = 0;
@@ -417,7 +455,7 @@ async function runImage(file){
     const found = await readFrame(worker, img, [480, 900]);
     renderLog();
     const list = registered();
-    const sorted = [...found.entries()].sort((a,b) => b[1]-a[1]);
+    const sorted = [...found.entries()].sort((a,b) => (a[0].includes('?') - b[0].includes('?')) || (b[1]-a[1]));
     const best = sorted.find(([p]) => list.includes(p)) || sorted[0];
     if (best){ setStatus('인식 완료'); showResult(best[0], '사진에서 읽음'); }
     else { setStatus('사진에서 번호판을 읽지 못했어요. 번호판이 크게 나온 사진으로 다시 해보세요.'); showResult(null); }
