@@ -102,6 +102,11 @@ function extractPlates(raw){
     const a = fixDigits(m[1]), c = m[2], b = fixDigits(m[3]);
     if (/^\d{2,3}$/.test(a) && /^\d{4}$/.test(b)) out.add(a + c + b);
   }
+  if (!out.size){
+    // 한글 한 글자만 못 읽은 경우: 앞 숫자 + ? + 뒤 4자리
+    const re2 = /(\d{2,3})\s*[^\d\s]{1,2}\s*(\d{4})/g;
+    while ((m = re2.exec(text))) out.add(m[1] + '?' + m[2]);
+  }
   return [...out];
 }
 
@@ -117,11 +122,13 @@ function showResult(plate, how){
     $('gNote').textContent = '번호판이 잘 안 보였어요. 더 가까이, 정면에서 다시 찍거나 아래에 직접 입력해 보세요.';
     return;
   }
-  const hit = list.includes(plate);
+  const wild = plate.includes('?');
+  const hit = wild ? list.some(r => r.replace(/[가-힣]/, '?') === plate) : list.includes(plate);
   g.className = 'gate ' + (hit ? 'ok' : 'no');
   $('gBig').textContent = hit ? '차단바 열림' : '차단바 닫힘';
   $('gPlate').textContent = plate;
   let note = hit ? '등록된 차량입니다.' : '등록되지 않은 차량입니다.';
+  if (wild) note = hit ? '숫자는 등록 차량과 같아요. 한글 글자 하나는 읽지 못했어요.' : '등록되지 않은 차량입니다. (한글 글자 하나는 읽지 못했어요)';
   if (!hit){
     const near = list.find(r => r.length === plate.length && [...r].filter((ch,i)=>ch!==plate[i]).length === 1);
     if (near) note += ` (등록된 ${near}와 한 글자만 달라요. 인식 오류일 수 있어요)`;
@@ -323,11 +330,18 @@ function cropVariants(v, b, W, H){
   const w = Math.min(sw(v) - x, (b.w + 2*padX) * sx), h = Math.min(sh(v) - y, (b.h + 2*padY) * sy);
   const s = Math.min(900 / w, 110 / h);
   const cw = Math.max(40, Math.round(w * s)), ch = Math.max(20, Math.round(h * s)), B = 12;
+  // 크게 줄일 때는 반씩 여러 번 줄여서(모니터 줄무늬 같은 잔물결이 생기지 않게) 부드럽게 만듦
+  let cur = document.createElement('canvas'); cur.width = Math.max(1, Math.round(w)); cur.height = Math.max(1, Math.round(h));
+  cur.getContext('2d').drawImage(v, x, y, w, h, 0, 0, cur.width, cur.height);
+  while (cur.width / 2 >= cw){
+    const n = document.createElement('canvas'); n.width = Math.round(cur.width / 2); n.height = Math.round(cur.height / 2);
+    const nx = n.getContext('2d'); nx.imageSmoothingQuality = 'high'; nx.drawImage(cur, 0, 0, n.width, n.height); cur = n;
+  }
   const c = document.createElement('canvas'); c.width = cw + 2*B; c.height = ch + 2*B;
   const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
-  ctx.drawImage(v, x, y, w, h, B, B, cw, ch);
+  ctx.imageSmoothingQuality = 'high'; ctx.drawImage(cur, 0, 0, cur.width, cur.height, B, B, cw, ch);
   const g = grayData(c), st = stretch(g);
-  return { ratio: b.w / b.h, list: [['대비 보정', gToCanvas(st, c.width, c.height)], ['어두운 곳 보정', gToCanvas(stretch(gamma(st, 0.55)), c.width, c.height)]], thumb: gToCanvas(st, c.width, c.height) };
+  return { ratio: b.w / b.h, list: [['대비 보정', gToCanvas(st, c.width, c.height)], ['어두운 곳 보정', gToCanvas(stretch(gamma(st, 0.55)), c.width, c.height)], ['흑백 이진화', gToCanvas(otsu(st), c.width, c.height)]], thumb: gToCanvas(st, c.width, c.height) };
 }
 // 한 장면(카메라 한 컷 또는 불러온 사진)에서 번호판 후보를 찾아 읽고, 읽힌 번호판 목록을 돌려줌
 async function readFrame(worker, src, widths){
@@ -342,14 +356,20 @@ async function readFrame(worker, src, widths){
       if (b.guide && found.size) break;   // 자동으로 이미 번호판을 읽었으면 점선 상자는 건너뜀
       const cv = cropVariants(src, b, W, H);
       const th = cv.thumb; th.style.cssText = 'height:44px;width:auto;margin:0;border:1px solid ' + (b.guide ? '#bbb' : '#2456d6'); dbg.appendChild(th);
-      await worker.setParameters({ tessedit_pageseg_mode: cv.ratio < 2.8 ? '6' : '7', tessedit_char_whitelist: PLATE_CHARS });
-      for (const [name, c] of cv.list){
-        const r = await worker.recognize(c);
-        const fs = extractPlates(r.data.text);
-        logRows.unshift([new Date().toLocaleTimeString('ko-KR'), (b.guide ? '점선 상자' : '자동') + '·' + name, (r.data.text||'').replace(/\s+/g,' ').trim().slice(0,40), fs.join(', ') || '-']);
-        if (logRows.length > 12) logRows.pop();
-        fs.forEach(f => found.set(f, (found.get(f)||0) + 1));
-        if (fs.length) break;
+      const psm = cv.ratio < 2.8 ? '6' : '7';
+      let hit = false;
+      // 1차: 숫자·번호판 한글만 허용해서 읽기, 2차: 제한 없이 읽기
+      for (const [limit, label] of [[true, '제한'], [false, '자유']]){
+        await worker.setParameters({ tessedit_pageseg_mode: psm, tessedit_char_whitelist: limit ? PLATE_CHARS : '' });
+        for (const [name, c] of cv.list){
+          const r = await worker.recognize(c);
+          const fs = extractPlates(r.data.text);
+          logRows.unshift([new Date().toLocaleTimeString('ko-KR'), (b.guide ? '점선' : '자동') + '·' + name + '·' + label, (r.data.text||'').replace(/\s+/g,' ').trim().slice(0,40), fs.join(', ') || '-']);
+          if (logRows.length > 14) logRows.pop();
+          fs.forEach(f => found.set(f, (found.get(f)||0) + 1));
+          if (fs.length){ hit = true; break; }
+        }
+        if (hit) break;
       }
     }
     if (found.size) break;   // 큰 크기에서 못 찾았을 때만 다음 크기로
