@@ -287,6 +287,71 @@ function getWorker(){
   return workerP;
 }
 
+
+// ---------- 고성능 인식 엔진: PaddleOCR 한국어 인식 모델(ONNX) ----------
+// 번호판 부분을 잘라서 이 모델로 먼저 읽고, 못 읽으면 위의 Tesseract로 다시 읽음
+const ORT_VER = '1.20.1';
+const PP_BASE = 'https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/korean/';
+let ppP = null;
+function loadScript(src){
+  return new Promise((res, rej) => { const el = document.createElement('script'); el.src = src; el.onload = res; el.onerror = () => rej(new Error('스크립트를 불러오지 못했어요: ' + src)); document.head.appendChild(el); });
+}
+function getPP(){
+  if (ppP) return ppP;
+  ppP = (async () => {
+    setStatus('고성능 인식 엔진을 내려받는 중… (모델 약 13MB, 처음 한 번만)');
+    if (!window.ort) await loadScript(`https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VER}/dist/ort.min.js`);
+    ort.env.wasm.wasmPaths = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VER}/dist/`;
+    ort.env.wasm.numThreads = 1;
+    const get = async (name, kind) => { const r = await fetch(PP_BASE + name); if (!r.ok) throw new Error(name + ' 내려받기 실패 (' + r.status + ')'); return kind === 'text' ? r.text() : r.arrayBuffer(); };
+    const [buf, txt] = await Promise.all([get('rec.onnx'), get('dict.txt', 'text')]);
+    const dict = txt.split('\n').map(l => l.replace(/\r$/, ''));
+    if (dict.length && dict[dict.length-1] === '') dict.pop();
+    const session = await ort.InferenceSession.create(new Uint8Array(buf), { executionProviders: ['wasm'] });
+    return { session, dict, h: 0 };
+  })().catch(e => { ppP = null; throw e; });
+  return ppP;
+}
+// 가로로 긴 한 줄 글자 이미지를 읽어 문자열로 돌려줌
+async function ppRecognize(pp, canvas){
+  const heights = pp.h ? [pp.h] : [48, 32];
+  let lastErr = null;
+  for (const H of heights){
+    try {
+      const W = Math.max(16, Math.min(800, Math.round(canvas.width * H / canvas.height)));
+      const t = document.createElement('canvas'); t.width = W; t.height = H;
+      const tx = t.getContext('2d', {willReadFrequently:true}); tx.imageSmoothingQuality = 'high'; tx.drawImage(canvas, 0, 0, W, H);
+      const d = tx.getImageData(0, 0, W, H).data;
+      const f = new Float32Array(3 * H * W);
+      for (let i = 0; i < H*W; i++){ const v = (d[i*4] / 255 - 0.5) / 0.5; f[i] = v; f[H*W + i] = v; f[2*H*W + i] = v; }
+      const out = await pp.session.run({ [pp.session.inputNames[0]]: new ort.Tensor('float32', f, [1, 3, H, W]) });
+      const o = out[pp.session.outputNames[0]], dims = o.dims, T = dims[dims.length-2], C = dims[dims.length-1], data = o.data;
+      const chars = ['', ...pp.dict]; if (C === pp.dict.length + 2) chars.push(' ');
+      let text = '', prev = -1;
+      for (let ti = 0; ti < T; ti++){
+        let bi = 0, bv = -1e9; const off = ti * C;
+        for (let ci = 0; ci < C; ci++){ const v = data[off + ci]; if (v > bv){ bv = v; bi = ci; } }
+        if (bi !== 0 && bi !== prev) text += chars[bi] || '';
+        prev = bi;
+      }
+      pp.h = H;
+      return text;
+    } catch(e){ lastErr = e; }
+  }
+  throw lastErr;
+}
+// 두 엔진을 준비 (둘 중 하나만 준비돼도 진행)
+let curEng = null;
+async function getEngines(){
+  const eng = { pp: null, worker: null, errs: [] };
+  try { eng.pp = await getPP(); } catch(e){ eng.errs.push('고성능 엔진: ' + (e && e.message || e)); }
+  setStatus('기본 인식 엔진을 준비하는 중…');
+  try { eng.worker = await getWorker(); } catch(e){ eng.errs.push('기본 엔진: ' + (e && e.message || e)); }
+  if (!eng.pp && !eng.worker) throw new Error(eng.errs.join(' / '));
+  curEng = eng;
+  return eng;
+}
+
 let stream = null, running = false;
 const recent = [];      // 최근 읽은 번호판 후보 (최대 6번)
 let holdUntil = 0;
@@ -301,11 +366,11 @@ async function start(){
   } catch(e){ setStatus('카메라를 켜지 못했어요: ' + (e && e.message || e) + '\n브라우저의 카메라 허용을 확인해 주세요.', true); return; }
   const v = $('vv'); v.srcObject = stream; $('vwrap').style.display = 'block'; await v.play().catch(()=>{});
   running = true; $('startBtn').disabled = true; $('stopBtn').disabled = false;
-  let worker;
-  try { worker = await getWorker(); }
+  let eng;
+  try { eng = await getEngines(); }
   catch(e){ setStatus('인식 엔진을 불러오지 못했어요: ' + (e && e.message || e), true); stop(); return; }
-  setStatus('인식 중… 번호판을 화면에 보여주세요.');
-  loop(worker);
+  setStatus('인식 중… 번호판을 화면에 보여주세요.' + (eng.pp ? '' : ' (고성능 엔진 없이 기본 엔진만 사용 중)'));
+  loop(eng);
 }
 function stop(){
   running = false;
@@ -373,7 +438,8 @@ async function refineMiddle(worker, canvas, d){
   return ch ? m[1] + ch + m[3] : null;
 }
 
-async function readFrame(worker, src, widths){
+async function readFrame(eng, src, widths){
+  const worker = eng.worker;
   const found = new Map();
   const dbg = $('dbg'); dbg.innerHTML = ''; $('dbgNote').style.display = 'block';
   for (const Wd of widths){
@@ -389,6 +455,20 @@ async function readFrame(worker, src, widths){
       const th = cv.thumb; th.style.cssText = 'height:44px;width:auto;margin:0;border:1px solid ' + (b.guide ? '#bbb' : '#2456d6'); dbg.appendChild(th);
       const psm = cv.ratio < 2.8 ? '6' : '7';
       let hit = false;
+      // 먼저 고성능 엔진(PaddleOCR 한국어)으로 읽기
+      if (eng.pp){
+        for (const [name, c] of cv.list){
+          let text = '';
+          try { text = await ppRecognize(eng.pp, c); }
+          catch(e){ eng.errs.push('고성능 엔진 오류: ' + (e && e.message || e)); eng.pp = null; break; }
+          const fs = extractPlates(text);
+          logRows.unshift([new Date().toLocaleTimeString('ko-KR'), (b.guide ? '점선' : '자동') + '·' + name + '·고성능', text.replace(/\s+/g,' ').trim().slice(0,40), fs.join(', ') || '-']);
+          if (logRows.length > 14) logRows.pop();
+          fs.forEach(f => found.set(f, (found.get(f)||0) + 1));
+          if (fs.length){ hit = true; if (fs.some(f => !f.includes('?'))) strictFound = true; break; }
+        }
+      }
+      if (hit || !worker) continue;
       // 1차: 숫자·번호판 한글만 허용해서 읽기, 2차: 제한 없이 읽기
       for (const [limit, label] of [[true, '제한'], [false, '자유']]){
         const setMain = () => worker.setParameters({ tessedit_pageseg_mode: psm, tessedit_char_whitelist: limit ? PLATE_CHARS : '' });
@@ -415,16 +495,17 @@ async function readFrame(worker, src, widths){
   return found;
 }
 function renderLog(){
-  $('cands').innerHTML = '<tr><th>시각</th><th>방식</th><th>읽은 글자</th><th>번호판</th></tr>' + logRows.map(r => '<tr>'+r.map(x=>`<td>${String(x).replace(/[<>&]/g,'')}</td>`).join('')+'</tr>').join('');
+  const errs = curEng ? [...new Set(curEng.errs)].map(e => `<tr><td colspan="4" style="color:#b42318">${String(e).replace(/[<>&]/g,'')}</td></tr>`).join('') : '';
+  $('cands').innerHTML = '<tr><th>시각</th><th>방식</th><th>읽은 글자</th><th>번호판</th></tr>' + errs + logRows.map(r => '<tr>'+r.map(x=>`<td>${String(x).replace(/[<>&]/g,'')}</td>`).join('')+'</tr>').join('');
 }
-async function loop(worker){
+async function loop(eng){
   const v = $('vv');
   while (running){
     if (v.videoWidth === 0){ await new Promise(r => setTimeout(r, 200)); continue; }
     // 결과를 보여준 직후 잠깐은 같은 차를 다시 읽지 않음
     if (Date.now() < holdUntil){ await new Promise(r => setTimeout(r, 200)); continue; }
     try {
-      const found = await readFrame(worker, v, [480]);
+      const found = await readFrame(eng, v, [480]);
       recent.push([...found.keys()]); if (recent.length > 6) recent.shift();
       const count = new Map();
       for (const fs of recent) for (const f of fs) count.set(f, (count.get(f)||0) + 1);
@@ -448,11 +529,11 @@ async function runImage(file){
     const url = URL.createObjectURL(file);
     const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('사진을 열 수 없어요')); i.src = url; });
     setStatus('인식 엔진을 준비하는 중…');
-    let worker;
-    try { worker = await getWorker(); }
+    let eng;
+    try { eng = await getEngines(); }
     catch(e){ setStatus('인식 엔진을 불러오지 못했어요: ' + (e && e.message || e), true); return; }
     setStatus('사진에서 번호판을 찾아 읽는 중…');
-    const found = await readFrame(worker, img, [480, 900]);
+    const found = await readFrame(eng, img, [480, 900]);
     renderLog();
     const list = registered();
     const sorted = [...found.entries()].sort((a,b) => (a[0].includes('?') - b[0].includes('?')) || (b[1]-a[1]));
