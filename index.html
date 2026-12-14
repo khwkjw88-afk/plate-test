@@ -51,6 +51,10 @@
     <button id="startBtn">카메라 켜기</button>
     <button id="stopBtn" class="sec" disabled>끄기</button>
   </div>
+  <div class="row" style="margin-top:8px">
+    <label class="btn sec" for="pick">사진·스크린샷 불러와서 읽기</label>
+  </div>
+  <input id="pick" type="file" accept="image/*">
   <div id="vwrap" style="position:relative;margin-top:10px;display:none">
     <video id="vv" playsinline muted style="width:100%;border-radius:10px;background:#000;display:block"></video>
     <div style="position:absolute;left:15%;top:38%;width:70%;height:24%;border:2px dashed rgba(255,255,255,.85);border-radius:6px;pointer-events:none"></div>
@@ -259,7 +263,7 @@ function detectPlates(g, w, h, opt){
     boxes.push({x:x0, y:y0, w:bw, h:bh, score: ratioScore * fill * (contrast/255) * Math.sqrt(bw*bh)});
   }
   boxes.sort((a,b) => b.score - a.score);
-  return boxes.slice(0, 4);
+  return boxes.slice(0, 6);
 }
 
 // ---------- OCR ----------
@@ -304,18 +308,19 @@ function stop(){
 }
 // 번호판에 쓰이는 글자만 읽도록 제한 (숫자 + 번호판용 한글)
 const PLATE_CHARS = '0123456789가나다라마거너더러머버서어저고노도로모보소오조구누두루무부수우주하허호바사아자배';
-function frameGray(v){
-  const W = 480, H = Math.round(v.videoHeight * W / v.videoWidth);
+const sw = el => el.videoWidth || el.naturalWidth || el.width, sh = el => el.videoHeight || el.naturalHeight || el.height;
+function frameGray(v, W){
+  W = W || 480; const H = Math.round(sh(v) * W / sw(v));
   const c = document.createElement('canvas'); c.width = W; c.height = H;
   const ctx = c.getContext('2d', {willReadFrequently:true}); ctx.drawImage(v, 0, 0, W, H);
   return {g: grayData(c), W, H};
 }
 // 후보 상자 부분만 원본 해상도에서 잘라 크게 키우고, 대비를 보정한 사본 두 개를 만듦
 function cropVariants(v, b, W, H){
-  const sx = v.videoWidth / W, sy = v.videoHeight / H;
+  const sx = sw(v) / W, sy = sh(v) / H;
   const padX = b.w * 0.08, padY = b.h * 0.25;
   const x = Math.max(0, (b.x - padX) * sx), y = Math.max(0, (b.y - padY) * sy);
-  const w = Math.min(v.videoWidth - x, (b.w + 2*padX) * sx), h = Math.min(v.videoHeight - y, (b.h + 2*padY) * sy);
+  const w = Math.min(sw(v) - x, (b.w + 2*padX) * sx), h = Math.min(sh(v) - y, (b.h + 2*padY) * sy);
   const s = Math.min(900 / w, 110 / h);
   const cw = Math.max(40, Math.round(w * s)), ch = Math.max(20, Math.round(h * s)), B = 12;
   const c = document.createElement('canvas'); c.width = cw + 2*B; c.height = ch + 2*B;
@@ -324,6 +329,36 @@ function cropVariants(v, b, W, H){
   const g = grayData(c), st = stretch(g);
   return { ratio: b.w / b.h, list: [['대비 보정', gToCanvas(st, c.width, c.height)], ['어두운 곳 보정', gToCanvas(stretch(gamma(st, 0.55)), c.width, c.height)]], thumb: gToCanvas(st, c.width, c.height) };
 }
+// 한 장면(카메라 한 컷 또는 불러온 사진)에서 번호판 후보를 찾아 읽고, 읽힌 번호판 목록을 돌려줌
+async function readFrame(worker, src, widths){
+  const found = new Map();
+  const dbg = $('dbg'); dbg.innerHTML = ''; $('dbgNote').style.display = 'block';
+  for (const Wd of widths){
+    const {g, W, H} = frameGray(src, Wd);
+    const cands = detectPlates(g, W, H).slice(0, widths.length > 1 ? 5 : 3);
+    cands.push({x: W*0.15, y: H*0.38, w: W*0.7, h: H*0.24, guide: true});
+    for (const b of cands){
+      if (!running && src === $('vv')) return found;
+      if (b.guide && found.size) break;   // 자동으로 이미 번호판을 읽었으면 점선 상자는 건너뜀
+      const cv = cropVariants(src, b, W, H);
+      const th = cv.thumb; th.style.cssText = 'height:44px;width:auto;margin:0;border:1px solid ' + (b.guide ? '#bbb' : '#2456d6'); dbg.appendChild(th);
+      await worker.setParameters({ tessedit_pageseg_mode: cv.ratio < 2.8 ? '6' : '7', tessedit_char_whitelist: PLATE_CHARS });
+      for (const [name, c] of cv.list){
+        const r = await worker.recognize(c);
+        const fs = extractPlates(r.data.text);
+        logRows.unshift([new Date().toLocaleTimeString('ko-KR'), (b.guide ? '점선 상자' : '자동') + '·' + name, (r.data.text||'').replace(/\s+/g,' ').trim().slice(0,40), fs.join(', ') || '-']);
+        if (logRows.length > 12) logRows.pop();
+        fs.forEach(f => found.set(f, (found.get(f)||0) + 1));
+        if (fs.length) break;
+      }
+    }
+    if (found.size) break;   // 큰 크기에서 못 찾았을 때만 다음 크기로
+  }
+  return found;
+}
+function renderLog(){
+  $('cands').innerHTML = '<tr><th>시각</th><th>방식</th><th>읽은 글자</th><th>번호판</th></tr>' + logRows.map(r => '<tr>'+r.map(x=>`<td>${String(x).replace(/[<>&]/g,'')}</td>`).join('')+'</tr>').join('');
+}
 async function loop(worker){
   const v = $('vv');
   while (running){
@@ -331,28 +366,8 @@ async function loop(worker){
     // 결과를 보여준 직후 잠깐은 같은 차를 다시 읽지 않음
     if (Date.now() < holdUntil){ await new Promise(r => setTimeout(r, 200)); continue; }
     try {
-      const {g, W, H} = frameGray(v);
-      // 자동으로 찾은 후보 + 점선 상자 안쪽을 함께 읽음
-      const cands = detectPlates(g, W, H).slice(0, 3);
-      cands.push({x: W*0.15, y: H*0.38, w: W*0.7, h: H*0.24, guide: true});
-      const dbg = $('dbg'); dbg.innerHTML = ''; $('dbgNote').style.display = 'block';
-      const found = new Set();
-      for (const b of cands){
-        if (!running) break;
-        if (b.guide && found.size) break;   // 자동으로 이미 번호판을 읽었으면 점선 상자는 건너뜀
-        const cv = cropVariants(v, b, W, H);
-        const th = cv.thumb; th.style.cssText = 'height:44px;width:auto;margin:0;border:1px solid ' + (b.guide ? '#bbb' : '#2456d6'); dbg.appendChild(th);
-        await worker.setParameters({ tessedit_pageseg_mode: cv.ratio < 2.8 ? '6' : '7', tessedit_char_whitelist: PLATE_CHARS });
-        for (const [name, c] of cv.list){
-          const r = await worker.recognize(c);
-          const fs = extractPlates(r.data.text);
-          logRows.unshift([new Date().toLocaleTimeString('ko-KR'), (b.guide ? '점선 상자' : '자동') + '·' + name, (r.data.text||'').replace(/\s+/g,' ').trim().slice(0,40), fs.join(', ') || '-']);
-          if (logRows.length > 12) logRows.pop();
-          fs.forEach(f => found.add(f));
-          if (fs.length) break;
-        }
-      }
-      recent.push([...found]); if (recent.length > 6) recent.shift();
+      const found = await readFrame(worker, v, [480]);
+      recent.push([...found.keys()]); if (recent.length > 6) recent.shift();
       const count = new Map();
       for (const fs of recent) for (const f of fs) count.set(f, (count.get(f)||0) + 1);
       const best = [...count.entries()].sort((a,b)=>b[1]-a[1])[0];
@@ -360,10 +375,36 @@ async function loop(worker){
         showResult(best[0], `최근 ${recent.length}번 중 ${best[1]}번 일치`);
         holdUntil = Date.now() + 6000; recent.length = 0;
       }
-      $('cands').innerHTML = '<tr><th>시각</th><th>방식</th><th>읽은 글자</th><th>번호판</th></tr>' + logRows.map(r => '<tr>'+r.map(x=>`<td>${String(x).replace(/[<>&]/g,'')}</td>`).join('')+'</tr>').join('');
+      renderLog();
     } catch(e){ setStatus('오류: ' + (e && e.message || e), true); await new Promise(r => setTimeout(r, 1000)); }
   }
 }
+// 사진·스크린샷 한 장 읽기
+let imgBusy = false;
+async function runImage(file){
+  if (!file || imgBusy) return;
+  imgBusy = true;
+  if (running) stop();
+  $('gate').className = 'gate';
+  try {
+    const url = URL.createObjectURL(file);
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('사진을 열 수 없어요')); i.src = url; });
+    setStatus('인식 엔진을 준비하는 중…');
+    let worker;
+    try { worker = await getWorker(); }
+    catch(e){ setStatus('인식 엔진을 불러오지 못했어요: ' + (e && e.message || e), true); return; }
+    setStatus('사진에서 번호판을 찾아 읽는 중…');
+    const found = await readFrame(worker, img, [480, 900]);
+    renderLog();
+    const list = registered();
+    const sorted = [...found.entries()].sort((a,b) => b[1]-a[1]);
+    const best = sorted.find(([p]) => list.includes(p)) || sorted[0];
+    if (best){ setStatus('인식 완료'); showResult(best[0], '사진에서 읽음'); }
+    else { setStatus('사진에서 번호판을 읽지 못했어요. 번호판이 크게 나온 사진으로 다시 해보세요.'); showResult(null); }
+  } catch(e){ setStatus('오류: ' + (e && e.message || e), true); }
+  finally { imgBusy = false; }
+}
+$('pick').addEventListener('change', e => { runImage(e.target.files[0]); e.target.value = ''; });
 $('startBtn').addEventListener('click', start);
 $('stopBtn').addEventListener('click', stop);
 
