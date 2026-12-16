@@ -282,7 +282,7 @@ function getWorker(){
     workerPath: 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js',
     corePath: 'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1',
     langPath: 'https://cdn.jsdelivr.net/npm/@tesseract.js-data/kor/4.0.0_best_int',
-    logger: m => { if (m.status && m.status.startsWith('loading')) setStatus(`인식 엔진 준비 중… ${m.status} ${Math.round((m.progress||0)*100)}%`); }
+    logger: m => { if (m.status && m.status.startsWith('loading')) setStatus(`기본 인식 엔진 내려받는 중… (${m.status.includes('language') ? '한국어 데이터' : '엔진 파일'}, 끝나기 전에는 0%로 보여요)`); }
   }).catch(e => { workerP = null; throw e; });
   return workerP;
 }
@@ -303,7 +303,19 @@ function getPP(){
     if (!window.ort) await loadScript(`https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VER}/dist/ort.min.js`);
     ort.env.wasm.wasmPaths = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VER}/dist/`;
     ort.env.wasm.numThreads = 1;
-    const get = async (name, kind) => { const r = await fetch(PP_BASE + name); if (!r.ok) throw new Error(name + ' 내려받기 실패 (' + r.status + ')'); return kind === 'text' ? r.text() : r.arrayBuffer(); };
+    const get = async (name, kind) => {
+      const r = await fetch(PP_BASE + name); if (!r.ok) throw new Error(name + ' 내려받기 실패 (' + r.status + ')');
+      if (kind === 'text') return r.text();
+      if (!r.body || !r.body.getReader) return r.arrayBuffer();
+      const total = +r.headers.get('content-length') || 0, rd = r.body.getReader(), chunks = []; let got = 0;
+      for (;;){
+        const {done, value} = await rd.read(); if (done) break;
+        chunks.push(value); got += value.length;
+        setStatus(`고성능 인식 엔진 내려받는 중… ${(got/1e6).toFixed(1)}MB${total ? ' / ' + (total/1e6).toFixed(1) + 'MB' : ''}`);
+      }
+      const out = new Uint8Array(got); let o = 0; for (const c of chunks){ out.set(c, o); o += c.length; }
+      return out.buffer;
+    };
     const [buf, txt] = await Promise.all([get('rec.onnx'), get('dict.txt', 'text')]);
     const dict = txt.split('\n').map(l => l.replace(/\r$/, ''));
     if (dict.length && dict[dict.length-1] === '') dict.pop();
@@ -408,15 +420,31 @@ function cropTight(v, b, W, H){
 
 // 엔진들을 준비 (하나만 준비돼도 진행)
 let curEng = null;
+const withTimeout = (p, ms, label) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(label + ' 준비가 ' + Math.round(ms/1000) + '초 안에 끝나지 않았어요 (인터넷이 느리거나 막혔을 수 있어요)')), ms))]);
+// 번호판 전용 모델과 고성능 엔진을 동시에 준비. 기본 엔진(Tesseract)은 필요할 때만 불러옴
 async function getEngines(){
-  const eng = { lpr: null, pp: null, worker: null, errs: [] };
-  try { eng.lpr = await getLPR(); } catch(e){ eng.errs.push('번호판 전용 모델: ' + (e && e.message || e)); }
-  try { eng.pp = await getPP(); } catch(e){ eng.errs.push('고성능 엔진: ' + (e && e.message || e)); }
-  setStatus('기본 인식 엔진을 준비하는 중…');
-  try { eng.worker = await getWorker(); } catch(e){ eng.errs.push('기본 엔진: ' + (e && e.message || e)); }
-  if (!eng.lpr && !eng.pp && !eng.worker) throw new Error(eng.errs.join(' / '));
+  const eng = { lpr: null, pp: null, worker: null, workerTried: false, errs: [] };
+  setStatus('인식 모델을 준비하는 중…');
+  await Promise.all([
+    withTimeout(getLPR(), 60000, '번호판 전용 모델').then(v => { eng.lpr = v; }).catch(e => eng.errs.push('번호판 전용 모델: ' + (e && e.message || e))),
+    withTimeout(getPP(), 180000, '고성능 엔진').then(v => { eng.pp = v; }).catch(e => eng.errs.push('고성능 엔진: ' + (e && e.message || e)))
+  ]);
+  if (!eng.lpr && !eng.pp){
+    const w = await ensureWorker(eng);
+    if (!w) throw new Error(eng.errs.join(' / '));
+  }
   curEng = eng;
   return eng;
+}
+// 기본 엔진(Tesseract)은 다른 엔진이 읽지 못했을 때 처음으로 내려받음
+async function ensureWorker(eng){
+  if (eng.worker || eng.workerTried) return eng.worker;
+  eng.workerTried = true;
+  try {
+    setStatus('기본 인식 엔진을 내려받는 중… (처음 한 번만, 10MB 이상이라 시간이 걸려요)');
+    eng.worker = await withTimeout(getWorker(), 90000, '기본 엔진');
+  } catch(e){ eng.errs.push('기본 엔진: ' + (e && e.message || e)); }
+  return eng.worker;
 }
 
 let stream = null, running = false;
@@ -531,7 +559,6 @@ async function refineMiddle(worker, canvas, d){
 }
 
 async function readFrame(eng, src, widths){
-  const worker = eng.worker;
   const found = new Map();
   const dbg = $('dbg'); dbg.innerHTML = ''; $('dbgNote').style.display = 'block';
   for (const Wd of widths){
@@ -574,6 +601,7 @@ async function readFrame(eng, src, widths){
           if (fs.length){ hit = true; if (fs.some(f => !f.includes('?'))) strictFound = true; break; }
         }
       }
+      const worker = hit ? null : await ensureWorker(eng);
       if (!hit && worker){
       // 1차: 숫자·번호판 한글만 허용해서 읽기, 2차: 제한 없이 읽기
       for (const [limit, label] of [[true, '제한'], [false, '자유']]){
@@ -623,7 +651,7 @@ async function readFrame(eng, src, widths){
 }
 function renderLog(){
   const errs = curEng ? [...new Set(curEng.errs)].map(e => `<tr><td colspan="4" style="color:#b42318">${String(e).replace(/[<>&]/g,'')}</td></tr>`).join('') : '';
-  const info = curEng ? `<tr><td colspan="4" style="color:#667085">전용 모델: ${curEng.lpr ? '켜짐' : '꺼짐'} · 고성능 엔진: ${curEng.pp ? '켜짐 (입력 높이 ' + (curEng.pp.h || '?') + ', 글자 사전 ' + curEng.pp.dict.length + '자)' : '꺼짐'} · 기본 엔진: ${curEng.worker ? '켜짐' : '꺼짐'}</td></tr>` : '';
+  const info = curEng ? `<tr><td colspan="4" style="color:#667085">전용 모델: ${curEng.lpr ? '켜짐' : '꺼짐'} · 고성능 엔진: ${curEng.pp ? '켜짐 (입력 높이 ' + (curEng.pp.h || '?') + ', 글자 사전 ' + curEng.pp.dict.length + '자)' : '꺼짐'} · 기본 엔진: ${curEng.worker ? '켜짐' : (curEng.workerTried ? '실패' : '필요할 때 불러옴')}</td></tr>` : '';
   $('cands').innerHTML = '<tr><th>시각</th><th>방식</th><th>읽은 글자</th><th>번호판</th></tr>' + info + errs + logRows.map(r => '<tr>'+r.map(x=>`<td>${String(x).replace(/[<>&]/g,'')}</td>`).join('')+'</tr>').join('');
 }
 async function loop(eng){
